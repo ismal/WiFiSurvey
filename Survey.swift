@@ -7,12 +7,21 @@ import UniformTypeIdentifiers
 struct Radio: Identifiable {
     let ssid: String?
     let id, band: String
+    var bandColor: Color {
+        switch band {
+        case "2.4": return .blue
+        case "5": return .orange
+        case "6": return .purple
+        default: return .secondary
+        }
+    }
     var isHidden: Bool { ssid?.isEmpty != false }
     func matchesVisibility(hideHidden: Bool, namedOnly: Bool, names: [String:String]) -> Bool {
         (!hideHidden || !isHidden) && (!namedOnly || names[id]?.isEmpty == false)
     }
     var name: String { isHidden ? "Hidden" : (ssid ?? "") }
     let channel, signal, noise: Int
+    var info = ChannelInfo()
     var snr: String { noise < 0 && signal > noise ? "\(signal-noise)" : "—" }
     var color: Color { signal >= -60 ? .green : signal >= -70 ? .orange : .red }
 }
@@ -34,6 +43,7 @@ struct Frame {
     let time: Date
     let radios: [Radio]
     let connected: String?
+    var supported: [String:Set<Int>] = [:]
 }
 struct Snapshot {
     let label: String
@@ -45,11 +55,12 @@ func csv(_ records: [Snapshot], names: [String:String]) -> String {
         return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
     let iso = ISO8601DateFormatter()
-    var result = "Spot,UTC,SSID,BSSID,Device name,Band GHz,Channel,RSSI dBm,Noise dBm,Connected\r\n"
+    var result = "Spot,UTC,SSID,BSSID,Device name,Band GHz,Channel,RSSI dBm,Noise dBm,Connected,Width MHz,AP busy percent\r\n"
     for record in records {
         for r in record.frame.radios {
             let fields = [quote(record.label),iso.string(from: record.frame.time),quote(r.name),quote(r.id),quote(names[r.id] ?? ""),r.band,String(r.channel),String(r.signal),r.noise < 0 ? String(r.noise) : "",record.frame.connected == r.id ? "yes" : ""]
-            result += fields.joined(separator:",") + "\r\n"
+            let details = [r.info.width > 0 ? String(r.info.width) : "", r.info.utilization.map { String($0) } ?? ""]
+            result += (fields + details).joined(separator:",") + "\r\n"
         }
     }
     return result
@@ -71,11 +82,16 @@ func scan() throws -> Frame {
     for n in networks {
         guard let id = n.bssid?.uppercased(), !id.isEmpty, id != "00:00:00:00:00:00", id != "02:00:00:00:00:00" else { continue }
         let c = n.wlanChannel
-        let band = [1:"2.4",2:"5",3:"6"][c?.channelBand.rawValue ?? 0] ?? "?"
-        found[id] = Radio(ssid:n.ssid, id:id, band:band, channel:c?.channelNumber ?? 0, signal:n.rssiValue, noise:n.noiseMeasurement)
+        let band = bandName(c)
+        let width = [1:20,2:40,3:80,4:160][c?.channelWidth.rawValue ?? 0] ?? 0
+        found[id] = Radio(ssid:n.ssid, id:id, band:band, channel:c?.channelNumber ?? 0, signal:n.rssiValue, noise:n.noiseMeasurement, info:ChannelInfo(width:width, elements:n.informationElementData))
     }
     if found.isEmpty { throw networks.isEmpty ? ScanError.empty : ScanError.redacted }
-    return Frame(time:Date(), radios:found.values.sorted { $0.signal > $1.signal }, connected:wifi.bssid()?.uppercased())
+    var supported = [String:Set<Int>]()
+    for channel in wifi.supportedWLANChannels() ?? [] {
+        supported[bandName(channel),default:[]].insert(channel.channelNumber)
+    }
+    return Frame(time:Date(), radios:found.values.sorted { $0.signal > $1.signal }, connected:wifi.bssid()?.uppercased(), supported:supported)
 }
 
 final class Monitor: NSObject, ObservableObject, CLLocationManagerDelegate {
@@ -85,15 +101,25 @@ final class Monitor: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var stats = SignalStats()
     @Published var busy = false
     @Published var live = true
+    @Published var showChannels = false
+    @Published var channelBand = "2.4"
+    @Published var spotIndex = -1
     @Published var error = ""
     @Published var snapshots = [Snapshot]()
     @Published var names = UserDefaults.standard.dictionary(forKey:"RadioNames") as? [String:String] ?? [:]
+    private(set) var colorSlots = [String:Int]()
+    private func updateColors() {
+        let saved = UserDefaults.standard.dictionary(forKey:"DeviceColorSlots") as? [String:Int] ?? [:]
+        colorSlots = deviceColorSlots(names, keeping:saved)
+        if saved != colorSlots { UserDefaults.standard.set(colorSlots, forKey:"DeviceColorSlots") }
+    }
     @Published var editing: Radio?
     @Published var draft = ""
     func saveName(_ id: String) {
         let name = draft.trimmingCharacters(in:.whitespacesAndNewlines)
         names[id] = name.isEmpty ? nil : name
         UserDefaults.standard.set(names,forKey:"RadioNames")
+        updateColors()
         editing = nil
     }
     @Published var pins = [String]()
@@ -110,6 +136,7 @@ final class Monitor: NSObject, ObservableObject, CLLocationManagerDelegate {
     var allowed: Bool { status == .authorizedAlways }
     override init() {
         super.init()
+        updateColors()
         location.delegate = self
         status = location.authorizationStatus
     }
@@ -185,7 +212,29 @@ struct Trace: View {
     }
 }
 
+// Group by saved name independently of the currently visible scan and pin order.
+func deviceColorSlots(_ names: [String:String], keeping previous: [String:Int]) -> [String:Int] {
+    let keys = Set(names.values.map { $0.lowercased() })
+    var slots = previous.filter { keys.contains($0.key) }
+    var used = Set(slots.values)
+    var next = 0
+    for key in keys.sorted() where slots[key] == nil {
+        while used.contains(next) { next += 1 }
+        slots[key] = next
+        used.insert(next)
+    }
+    return slots
+}
+
 struct Dashboard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private func deviceColor(_ id: String) -> Color {
+        guard let name = monitor.names[id], let slot = monitor.colorSlots[name.lowercased()] else { return .secondary }
+        let hue = (0.61 + Double(slot) * 0.381966).truncatingRemainder(dividingBy: 1)
+        return Color(hue:hue, saturation:colorScheme == .dark ? 0.51 : 0.85,
+                     brightness:colorScheme == .dark ? 1 : 0.53)
+    }
+
     @StateObject private var monitor = Monitor()
     private let tick = Timer.publish(every:10,on:.main,in:.common).autoconnect()
     var frame: Frame? { monitor.history.last }
@@ -208,8 +257,12 @@ struct Dashboard: View {
                 Image(systemName:"wifi").font(.title).foregroundStyle(.teal)
                 Text("WiFi Survey").font(.title2.bold())
                 Spacer()
+                Picker("View",selection:$monitor.showChannels) {
+                    Text("Networks").tag(false)
+                    Text("Channels").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).frame(width:210)
                 if monitor.busy { ProgressView().controlSize(.small) }
-                if let frame { Text("Last scan  " + frame.time.formatted(date:.omitted,time:.standard)).foregroundStyle(.secondary) }
+                if let frame { Text("Live scan  " + frame.time.formatted(date:.omitted,time:.standard)).foregroundStyle(.secondary) }
                 Toggle("Every 10s",isOn:$monitor.live).toggleStyle(.switch).controlSize(.small)
                 Button("Scan now") { monitor.refresh() }.disabled(monitor.busy || !monitor.allowed)
             }
@@ -223,9 +276,13 @@ struct Dashboard: View {
                 }
             } else {
                 if !monitor.error.isEmpty { Label(monitor.error,systemImage:"exclamationmark.triangle").foregroundStyle(.orange) }
-                graph
-                table
-                footer
+                if monitor.showChannels {
+                    ChannelView(monitor:monitor)
+                } else {
+                    graph
+                    table
+                }
+                if !monitor.showChannels || monitor.spotIndex == -1 { footer }
             }
         }.padding(20).frame(minWidth:1090,minHeight:640)
         .sheet(item:$monitor.editing) { radio in
@@ -317,10 +374,15 @@ struct Dashboard: View {
                             } label: {
                                 Label(monitor.names[r.id] ?? "Add name",systemImage:"pencil")
                                     .lineLimit(1).frame(width:160,alignment:.leading).contentShape(Rectangle())
-                            }.buttonStyle(.plain).foregroundStyle(monitor.names[r.id] == nil ? Color.secondary : Color.accentColor)
+                            }.buttonStyle(.plain).foregroundStyle(deviceColor(r.id))
                                 .help(monitor.names[r.id] ?? "Assign a name to this radio")
                             Text(r.id).font(.system(.body,design:.monospaced)).frame(width:156,alignment:.leading)
-                            Text(r.band).frame(width:46)
+                            Text(r.band)
+                                .font(.caption.bold())
+                                .frame(width:38, height:19)
+                                .background(r.bandColor.opacity(0.18), in: Capsule())
+                                .overlay(Capsule().strokeBorder(r.bandColor, lineWidth:1))
+                                .frame(width:46)
                             Text("\(r.channel)").frame(width:42)
                             HStack {
                                 ProgressView(value:min(1,max(0,Double(r.signal+100)/70))).tint(r.color)
@@ -356,6 +418,12 @@ struct Dashboard: View {
 @main struct SurveyApp: App {
     init() {
         if CommandLine.arguments.contains("--self-test") {
+            checkChannels()
+            let slots = deviceColorSlots(["AA":"Office","BB":"office","CC":"Loft"], keeping:[:])
+            precondition(slots.count == 2 && slots["office"] != slots["loft"])
+            let changed = deviceColorSlots(["BB":"Office","DD":"Attic"], keeping:slots)
+            precondition(changed["office"] == slots["office"] && changed["loft"] == nil)
+            precondition(changed["attic"] != changed["office"])
             let examples: [String?] = [nil, "", "Hidden", "Home"]
             let visible = examples.map { Radio(ssid:$0,id:"CC",band:"5",channel:36,signal:-58,noise:-93) }.filter { !$0.isHidden }
             precondition(visible.map(\.name) == ["Hidden","Home"])
